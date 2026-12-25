@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">COS17 QS Float</string>
+    <string name="module_description">Столбцы заполнения яркости и громкости плавают внутри пилюли вместе с иконками при свайпе между центром управления и шторкой уведомлений.</string>
+
+    <string-array name="xposed_scope">
+        <item>com.android.systemui</item>
+    </string-array>
+</resources>
