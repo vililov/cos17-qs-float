@@ -41,24 +41,35 @@
   зарегистрирована как участник, а заливка рисуется вьюхой на месте) - отсюда эффект
   «плавают иконки, а столбики стоят».
 
+## Ловушка с classloader (Vector 2.2)
+
+После перезагрузки телефона Vector стал отдавать legacy-модулям classloader,
+который не видит классы самого SystemUI: у всех модулей
+`ClassNotFoundException` даже на `com.android.systemui.statusbar.phone.ScrimController`,
+хотя классы есть в APK. `lpparam.classLoader` в этом состоянии бесполезен.
+
+Обход: вообще не искать классы хоста по имени. Хукаем `View.onAttachedToWindow`
+(framework-класс из boot-classpath), по имени класса в иерархии узнаём пилюлю,
+а остальные классы (`OplusQsVerticalSeekBar`, `COUIVerticalSeekBar`) берём у живых
+экземпляров (`slider.getClass()` и его superclass) и хукаем через
+`XposedBridge.hookMethod(Method, ...)`.
+
 ## Решение модуля
 
-Не привязываться к конкретному аниматору (их несколько, и состав участников зависит от
-режима/страницы), а измерять фактическое относительное смещение:
+Не привязываться к конкретному аниматору, а гнать «жидкость» от фактического
+движения пилюли:
 
-1. Хук `OplusQsBaseToggleSliderLayout.onAttachedToWindow` - вешаем
-   `ViewTreeObserver.OnPreDrawListener` на пилюлю (кадр перед отрисовкой).
-2. В pre-draw:
-   `icon = sum(translationX/Y) от toggleView до пилюли`,
-   `fill = sum(...) от seekbar до пилюли`,
-   `offset = icon - fill`.
-   Если пилюля целиком сдвинулась - обе суммы равны, offset = 0 (заливка уже едет).
-   Если сдвинулась только иконка - offset равен её сдвигу.
-3. Хуки `drawActiveTrack` / `drawActiveMixColorTrack`: перед отрисовкой
-   `canvas.save()`, `clipPath` по скруглённому прямоугольнику фона пилюли
-   (`getBackgroundRect()`/`getBackgroundRadius()`), `canvas.translate(offset)`,
-   после - `canvas.restore()`. Фон рисуется отдельно в `onDraw` и не двигается.
+1. В pre-draw каждый кадр берём `getLocationInWindow` пилюли, считаем скорость
+   и кормим пружину (`LAG_S`, `SPRING`, `DAMPING`), получаем смещение жидкости.
+2. Хуки `drawActiveTrack` / `drawActiveMixColorTrack`: перед отрисовкой
+   `canvas.save()`, `clipPath` по скруглённому фону пилюли, затем `clipPath`
+   по синусоиде у `mProgressRect.top` (0.5 волны, амплитуда из пружины),
+   после - `canvas.restore()`. Колонка и фон не двигаются, волнуется только
+   поверхность.
 
-Ограничение: если в прошивке иконка «плавает» не через translation, а, например,
-через scale/alpha, модуль заливку не сдвинет. Проверять в logcat по тегу `QsFloat`
-(смещения заметнее 0.5 px пишутся не чаще 2 раз/сек).
+Что не сработало: anti-aliased маска через `saveLayer` + `PorterDuff.DST_OUT`
+(хук вызывается, но заливка не меняется - похоже, blur-drawable игнорирует
+xfermode слоя). Поэтому край волны обрезан жёстко (без AA), хотя шаг выборки 1 px.
+
+Ограничение: если пилюля не двигается, волна затухает; амплитуду видно
+в logcat по тегу `QsFloat`.

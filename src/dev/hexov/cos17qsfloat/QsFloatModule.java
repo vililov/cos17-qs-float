@@ -1,7 +1,10 @@
 package dev.hexov.cos17qsfloat;
 
 import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.SystemClock;
@@ -10,7 +13,10 @@ import android.view.View;
 import android.view.ViewTreeObserver;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Method;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -20,14 +26,16 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * Turns the brightness/volume fill columns into a liquid that sloshes inside
- * its pill when the shade swipes between Control Center and notifications.
+ * Turns the brightness/volume fill columns into liquid: the pill movement
+ * feeds a small spring, and the fill surface becomes a travelling wave whose
+ * amplitude follows that spring. Only the top edge of the fill is reshaped,
+ * the column itself does not slide.
  *
- * <p>The pill position in the window is tracked every frame. Its velocity feeds
- * a small spring: the liquid lags behind the movement and then wobbles back,
- * tilting around the bottom of the pill. The fill drawing is translated and
- * rotated with a clip to the pill shape, so it always stays inside the capsule
- * while the pill background itself does not move.</p>
+ * <p>No host class is looked up by name through the framework's class loader
+ * (on some builds it does not see the app's own classes). Instead the module
+ * hooks {@link View#onAttachedToWindow()} from the boot class path, recognises
+ * the pill by its class name and takes every other class from the live view
+ * instances.</p>
  */
 public final class QsFloatModule implements IXposedHookLoadPackage {
 
@@ -36,29 +44,36 @@ public final class QsFloatModule implements IXposedHookLoadPackage {
 
     private static final String PILL_CLASS =
             "com.oplus.systemui.qs.base.seek.OplusQsBaseToggleSliderLayout";
-    private static final String SEEKBAR_CLASS =
-            "com.oplus.systemui.qs.base.seek.OplusQsVerticalSeekBar";
-    private static final String COUI_SEEKBAR_CLASS =
-            "com.coui.appcompat.seekbar.COUIVerticalSeekBar";
 
     /** Liquid lag behind the pill movement, seconds. */
     private static final float LAG_S = 0.012f;
     /** Spring stiffness and damping of the liquid. */
     private static final float SPRING = 140f;
     private static final float DAMPING = 14f;
-    /** Maximum liquid displacement in dp. */
+    /** Maximum liquid displacement in dp (feeds the wave amplitude). */
     private static final float MAX_OFFSET_DP = 10f;
-    /** Maximum surface tilt in degrees. */
-    private static final float MAX_TILT_DEG = 12f;
+    /** Maximum wave amplitude in dp. */
+    private static final float WAVE_MAX_AMP_DP = 5f;
+    /** Waves across the pill width (below one full wave on purpose). */
+    private static final float WAVE_COUNT = 0.5f;
+    /** Wave speed, radians per second. */
+    private static final float WAVE_SPEED = 6f;
+    /** Below this amplitude the stock surface is left untouched. */
+    private static final float WAVE_MIN_AMP = 0.3f;
+    /** Distance between wave samples, px. */
+    private static final int WAVE_STEP = 1;
 
     private static final boolean DEBUG = true;
     private static final long DEBUG_INTERVAL_MS = 500L;
 
-    /** Liquid state per seek bar: {offsetX, offsetY, angleDeg}. */
+    /** Liquid state per seek bar: {offsetX, velocityX}. */
     private static final Map<View, float[]> LIQUID = new WeakHashMap<>();
 
     /** Pre-draw listeners per pill, so they can be removed on detach. */
     private static final Map<View, ViewTreeObserver.OnPreDrawListener> LISTENERS = new WeakHashMap<>();
+
+    /** Seek bar methods already hooked, as "class#method". */
+    private static final Set<String> HOOKED = new HashSet<>();
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -66,47 +81,102 @@ public final class QsFloatModule implements IXposedHookLoadPackage {
             return;
         }
         try {
-            Class<?> pill = XposedHelpers.findClass(PILL_CLASS, lpparam.classLoader);
-            XposedHelpers.findAndHookMethod(pill, "onAttachedToWindow", new XC_MethodHook() {
+            Method attach = View.class.getDeclaredMethod("onAttachedToWindow");
+            XposedBridge.hookMethod(attach, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     View self = (View) param.thisObject;
-                    ViewTreeObserver observer = self.getViewTreeObserver();
-                    if (!observer.isAlive()) {
-                        return;
-                    }
-                    ViewTreeObserver.OnPreDrawListener listener = new PillPreDraw(self);
-                    observer.addOnPreDrawListener(listener);
-                    synchronized (LISTENERS) {
-                        LISTENERS.put(self, listener);
+                    if (isPill(self.getClass())) {
+                        onPillAttached(self);
                     }
                 }
             });
-            XposedHelpers.findAndHookMethod(pill, "onDetachedFromWindow", new XC_MethodHook() {
+            Method detach = View.class.getDeclaredMethod("onDetachedFromWindow");
+            XposedBridge.hookMethod(detach, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     View self = (View) param.thisObject;
-                    ViewTreeObserver.OnPreDrawListener listener;
-                    synchronized (LISTENERS) {
-                        listener = LISTENERS.remove(self);
-                    }
-                    if (listener != null && self.getViewTreeObserver().isAlive()) {
-                        self.getViewTreeObserver().removeOnPreDrawListener(listener);
+                    if (isPill(self.getClass())) {
+                        onPillDetached(self);
                     }
                 }
             });
-
-            Class<?> seekbar = XposedHelpers.findClass(SEEKBAR_CLASS, lpparam.classLoader);
-            XposedHelpers.findAndHookMethod(seekbar, "drawActiveMixColorTrack", Canvas.class,
-                    new ActiveTrackDrawHook());
-
-            Class<?> couiSeekbar = XposedHelpers.findClass(COUI_SEEKBAR_CLASS, lpparam.classLoader);
-            XposedHelpers.findAndHookMethod(couiSeekbar, "drawActiveTrack", Canvas.class,
-                    new ActiveTrackDrawHook());
-
             Log.i(TAG, "hooks installed");
         } catch (Throwable t) {
             XposedBridge.log("[QsFloat] hook failed: " + t);
+        }
+    }
+
+    private static boolean isPill(Class<?> type) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            if (PILL_CLASS.equals(c.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void onPillAttached(View pill) {
+        synchronized (LISTENERS) {
+            if (LISTENERS.containsKey(pill)) {
+                return;
+            }
+        }
+        ViewTreeObserver observer = pill.getViewTreeObserver();
+        if (!observer.isAlive()) {
+            return;
+        }
+        ViewTreeObserver.OnPreDrawListener listener = new PillPreDraw(pill);
+        observer.addOnPreDrawListener(listener);
+        synchronized (LISTENERS) {
+            LISTENERS.put(pill, listener);
+        }
+        try {
+            Object slider = XposedHelpers.callMethod(pill, "getSlider");
+            if (slider instanceof View) {
+                hookSeekBar(slider.getClass());
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "pill setup failed", t);
+        }
+    }
+
+    private static void onPillDetached(View pill) {
+        ViewTreeObserver.OnPreDrawListener listener;
+        synchronized (LISTENERS) {
+            listener = LISTENERS.remove(pill);
+        }
+        if (listener != null && pill.getViewTreeObserver().isAlive()) {
+            pill.getViewTreeObserver().removeOnPreDrawListener(listener);
+        }
+    }
+
+    /** Hooks the fill drawing methods found in the seek bar class hierarchy. */
+    private static void hookSeekBar(Class<?> seekBar) {
+        for (Class<?> c = seekBar; c != null && c != Object.class; c = c.getSuperclass()) {
+            hookDrawMethod(c, "drawActiveMixColorTrack");
+            hookDrawMethod(c, "drawActiveTrack");
+        }
+    }
+
+    private static void hookDrawMethod(Class<?> type, String name) {
+        String key = type.getName() + "#" + name;
+        synchronized (HOOKED) {
+            if (HOOKED.contains(key)) {
+                return;
+            }
+        }
+        try {
+            Method method = type.getDeclaredMethod(name, Canvas.class);
+            XposedBridge.hookMethod(method, new ActiveTrackDrawHook());
+            synchronized (HOOKED) {
+                HOOKED.add(key);
+            }
+            Log.d(TAG, "hooked " + key);
+        } catch (NoSuchMethodException ignored) {
+            // Not this class; the loop will try its parent.
+        } catch (Throwable t) {
+            Log.w(TAG, "hook " + key + " failed", t);
         }
     }
 
@@ -115,12 +185,10 @@ public final class QsFloatModule implements IXposedHookLoadPackage {
         private final WeakReference<View> pillRef;
         private final int[] location = new int[2];
         private float lastX;
-        private float lastY;
         private long lastAt;
         private float velocityX;
         private float offsetX;
-        private float offsetY;
-        private float velocityLiquidX;
+        private float liquidVelocityX;
         private float lastLoggedOffset;
         private long lastLoggedAt;
 
@@ -138,47 +206,41 @@ public final class QsFloatModule implements IXposedHookLoadPackage {
                 long now = SystemClock.uptimeMillis();
                 pill.getLocationInWindow(location);
                 float x = location[0];
-                float y = location[1];
                 float dt = lastAt == 0 ? 0f : Math.min(0.05f, (now - lastAt) / 1000f);
                 if (dt > 0f) {
                     float instantVx = (x - lastX) / dt;
                     velocityX = velocityX * 0.6f + instantVx * 0.4f;
-                    float targetX = -velocityX * LAG_S;
                     float maxOffset = MAX_OFFSET_DP * pill.getResources()
                             .getDisplayMetrics().density;
+                    float targetX = -velocityX * LAG_S;
                     targetX = Math.max(-maxOffset, Math.min(maxOffset, targetX));
 
-                    velocityLiquidX += ((targetX - offsetX) * SPRING - velocityLiquidX * DAMPING) * dt;
-                    offsetX += velocityLiquidX * dt;
+                    liquidVelocityX += ((targetX - offsetX) * SPRING
+                            - liquidVelocityX * DAMPING) * dt;
+                    offsetX += liquidVelocityX * dt;
                     offsetX = Math.max(-maxOffset, Math.min(maxOffset, offsetX));
-                    offsetY *= Math.max(0f, 1f - dt * 10f);
 
                     Object slider = XposedHelpers.callMethod(pill, "getSlider");
                     if (slider instanceof View) {
                         View seekbar = (View) slider;
-                        float halfWidth = Math.max(1f, seekbar.getWidth() / 2f);
-                        float angle = Math.max(-MAX_TILT_DEG, Math.min(MAX_TILT_DEG,
-                                (offsetX / halfWidth) * MAX_TILT_DEG * 2f));
                         synchronized (LIQUID) {
-                            LIQUID.put(seekbar, new float[]{offsetX, offsetY, angle});
+                            LIQUID.put(seekbar, new float[]{offsetX, liquidVelocityX});
                         }
                         if (Math.abs(offsetX - lastLoggedOffset) > 0.5f) {
                             lastLoggedOffset = offsetX;
                             if (now - lastLoggedAt > DEBUG_INTERVAL_MS) {
                                 lastLoggedAt = now;
                                 if (DEBUG) {
-                                    Log.d(TAG, "offsetX=" + offsetX + " angle=" + angle
-                                            + " vx=" + velocityX);
+                                    Log.d(TAG, "offsetX=" + offsetX + " vx=" + velocityX);
                                 }
                             }
                         }
-                        if (Math.abs(offsetX) > 0.05f || Math.abs(angle) > 0.05f) {
+                        if (Math.abs(offsetX) > WAVE_MIN_AMP) {
                             seekbar.invalidate();
                         }
                     }
                 }
                 lastX = x;
-                lastY = y;
                 lastAt = now;
             } catch (Throwable t) {
                 Log.w(TAG, "pre-draw failed", t);
@@ -188,10 +250,13 @@ public final class QsFloatModule implements IXposedHookLoadPackage {
     }
 
     /**
-     * Translates and tilts the active track (fill) with the liquid state,
-     * clipped to the pill so it never leaves its capsule.
+     * Reshapes the top edge of the active track into a travelling wave with a
+     * clip to the pill, so the column body stays in place and only its surface
+     * dips.
      */
     private static final class ActiveTrackDrawHook extends XC_MethodHook {
+        private final ThreadLocal<Boolean> clipped = new ThreadLocal<>();
+
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
             View self = (View) param.thisObject;
@@ -199,39 +264,56 @@ public final class QsFloatModule implements IXposedHookLoadPackage {
             synchronized (LIQUID) {
                 liquid = LIQUID.get(self);
             }
-            if (liquid == null || (liquid[0] == 0f && liquid[1] == 0f && liquid[2] == 0f)) {
+            if (liquid == null) {
                 return;
             }
-            Canvas canvas = (Canvas) param.args[0];
-            canvas.save();
+            float density = self.getResources().getDisplayMetrics().density;
+            float amplitude = Math.min(WAVE_MAX_AMP_DP * density, Math.abs(liquid[0]) * 0.8f);
+            if (amplitude < WAVE_MIN_AMP) {
+                return;
+            }
             try {
-                Rect rect = (Rect) XposedHelpers.callMethod(self, "getBackgroundRect");
+                Rect background = (Rect) XposedHelpers.callMethod(self, "getBackgroundRect");
                 float radius = (Float) XposedHelpers.callMethod(self, "getBackgroundRadius");
-                if (rect != null) {
-                    Path clip = new Path();
-                    clip.addRoundRect(new RectF(rect), radius, radius, Path.Direction.CW);
-                    canvas.clipPath(clip);
-                    canvas.translate(liquid[0], liquid[1]);
-                    canvas.rotate(liquid[2], rect.centerX(), rect.bottom);
-                } else {
-                    canvas.translate(liquid[0], liquid[1]);
+                Rect progress = (Rect) XposedHelpers.getObjectField(self, "mProgressRect");
+                if (background == null || progress == null) {
+                    return;
                 }
+                float phase = (SystemClock.uptimeMillis() / 1000f) * WAVE_SPEED;
+                float lambda = Math.max(1f, background.width() / WAVE_COUNT);
+                float surfaceY = progress.top;
+
+                Canvas canvas = (Canvas) param.args[0];
+                canvas.save();
+                clipped.set(Boolean.TRUE);
+
+                Path pillClip = new Path();
+                pillClip.addRoundRect(new RectF(background), radius, radius, Path.Direction.CW);
+                canvas.clipPath(pillClip);
+
+                Path wave = new Path();
+                wave.moveTo(background.left, background.bottom + radius);
+                for (int x = background.left; x <= background.right; x += WAVE_STEP) {
+                    float y = surfaceY + amplitude
+                            * (float) Math.sin(((x - background.left) / lambda)
+                            * 2f * Math.PI + phase);
+                    wave.lineTo(x, y);
+                }
+                wave.lineTo(background.right + 1, surfaceY);
+                wave.lineTo(background.right + 1, background.bottom + radius);
+                wave.close();
+                canvas.clipPath(wave);
             } catch (Throwable t) {
-                Log.w(TAG, "clip failed", t);
+                Log.w(TAG, "wave clip failed", t);
             }
         }
 
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
-            View self = (View) param.thisObject;
-            float[] liquid;
-            synchronized (LIQUID) {
-                liquid = LIQUID.get(self);
+            if (Boolean.TRUE.equals(clipped.get())) {
+                clipped.remove();
+                ((Canvas) param.args[0]).restore();
             }
-            if (liquid == null || (liquid[0] == 0f && liquid[1] == 0f && liquid[2] == 0f)) {
-                return;
-            }
-            ((Canvas) param.args[0]).restore();
         }
     }
 }
