@@ -58,8 +58,10 @@ public final class QsFloatModule implements IXposedHookLoadPackage {
     private static final float WAVE_COUNT = 0.5f;
     /** Wave speed, radians per second. */
     private static final float WAVE_SPEED = 6f;
-    /** Below this amplitude the stock surface is left untouched. */
+    /** Redraw threshold for the wave, px. */
     private static final float WAVE_MIN_AMP = 0.3f;
+    /** Permanent glow amplitude when the pill is at rest, dp. */
+    private static final float IDLE_GLOW_AMP_DP = 1.2f;
     /** Width of the soft edge drawn over the hard cut, dp. */
     private static final float FEATHER_DP = 2.5f;
     /** Distance between wave samples, px. */
@@ -290,10 +292,8 @@ public final class QsFloatModule implements IXposedHookLoadPackage {
                 return;
             }
             float density = self.getResources().getDisplayMetrics().density;
-            float amplitude = Math.min(WAVE_MAX_AMP_DP * density, Math.abs(liquid[0]) * 0.8f);
-            if (amplitude < WAVE_MIN_AMP) {
-                return;
-            }
+            float amplitude = Math.max(IDLE_GLOW_AMP_DP * density,
+                    Math.min(WAVE_MAX_AMP_DP * density, Math.abs(liquid[0]) * 0.8f));
             try {
                 Rect background = (Rect) XposedHelpers.callMethod(self, "getBackgroundRect");
                 float radius = (Float) XposedHelpers.callMethod(self, "getBackgroundRadius");
