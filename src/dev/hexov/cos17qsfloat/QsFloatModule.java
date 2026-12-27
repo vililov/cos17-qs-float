@@ -60,6 +60,8 @@ public final class QsFloatModule implements IXposedHookLoadPackage {
     private static final float WAVE_SPEED = 6f;
     /** Below this amplitude the stock surface is left untouched. */
     private static final float WAVE_MIN_AMP = 0.3f;
+    /** Width of the soft edge drawn over the hard cut, dp. */
+    private static final float FEATHER_DP = 2.5f;
     /** Distance between wave samples, px. */
     private static final int WAVE_STEP = 1;
 
@@ -249,13 +251,33 @@ public final class QsFloatModule implements IXposedHookLoadPackage {
         }
     }
 
+    /** Surface data kept between the before/after halves of one draw call. */
+    private static final class SurfaceState {
+        final Path line;
+        final Rect background;
+        final float radius;
+        final float surfaceY;
+        final int color;
+        final float density;
+
+        SurfaceState(Path line, Rect background, float radius, float surfaceY,
+                     int color, float density) {
+            this.line = line;
+            this.background = background;
+            this.radius = radius;
+            this.surfaceY = surfaceY;
+            this.color = color;
+            this.density = density;
+        }
+    }
+
     /**
      * Reshapes the top edge of the active track into a travelling wave with a
-     * clip to the pill, so the column body stays in place and only its surface
-     * dips.
+     * clip to the pill, then feathers the cut edge with a short gradient stroke
+     * so the hard clip does not read as a staircase.
      */
     private static final class ActiveTrackDrawHook extends XC_MethodHook {
-        private final ThreadLocal<Boolean> clipped = new ThreadLocal<>();
+        private final ThreadLocal<SurfaceState> surface = new ThreadLocal<>();
 
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
@@ -285,24 +307,40 @@ public final class QsFloatModule implements IXposedHookLoadPackage {
 
                 Canvas canvas = (Canvas) param.args[0];
                 canvas.save();
-                clipped.set(Boolean.TRUE);
 
                 Path pillClip = new Path();
                 pillClip.addRoundRect(new RectF(background), radius, radius, Path.Direction.CW);
                 canvas.clipPath(pillClip);
 
-                Path wave = new Path();
-                wave.moveTo(background.left, background.bottom + radius);
+                Path line = new Path();
+                boolean started = false;
                 for (int x = background.left; x <= background.right; x += WAVE_STEP) {
                     float y = surfaceY + amplitude
                             * (float) Math.sin(((x - background.left) / lambda)
                             * 2f * Math.PI + phase);
-                    wave.lineTo(x, y);
+                    if (!started) {
+                        line.moveTo(x, y);
+                        started = true;
+                    } else {
+                        line.lineTo(x, y);
+                    }
                 }
-                wave.lineTo(background.right + 1, surfaceY);
+                Path wave = new Path(line);
                 wave.lineTo(background.right + 1, background.bottom + radius);
+                wave.lineTo(background.left, background.bottom + radius);
                 wave.close();
                 canvas.clipPath(wave);
+
+                int color = 0xFFFFFFFF;
+                try {
+                    int progressColor = XposedHelpers.getIntField(self, "mProgressColor");
+                    if ((progressColor >>> 24) != 0) {
+                        color = progressColor;
+                    }
+                } catch (Throwable ignored) {
+                }
+                surface.set(new SurfaceState(line, background, radius, surfaceY,
+                        color, density));
             } catch (Throwable t) {
                 Log.w(TAG, "wave clip failed", t);
             }
@@ -310,10 +348,32 @@ public final class QsFloatModule implements IXposedHookLoadPackage {
 
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
-            if (Boolean.TRUE.equals(clipped.get())) {
-                clipped.remove();
-                ((Canvas) param.args[0]).restore();
+            SurfaceState state = surface.get();
+            if (state == null) {
+                return;
             }
+            surface.remove();
+            Canvas canvas = (Canvas) param.args[0];
+            canvas.restore();
+
+            float feather = FEATHER_DP * state.density;
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(feather * 2f);
+            paint.setShader(new android.graphics.LinearGradient(
+                    0f, state.surfaceY - feather,
+                    0f, state.surfaceY + feather,
+                    state.color & 0x00FFFFFF,
+                    state.color | 0xFF000000,
+                    android.graphics.Shader.TileMode.CLAMP));
+
+            canvas.save();
+            Path pillClip = new Path();
+            pillClip.addRoundRect(new RectF(state.background), state.radius, state.radius,
+                    Path.Direction.CW);
+            canvas.clipPath(pillClip);
+            canvas.drawPath(state.line, paint);
+            canvas.restore();
         }
     }
 }
